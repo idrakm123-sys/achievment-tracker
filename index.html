@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <title>حساب انجاز النهاردة؟</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      background-color: #f0f2f5;
+      text-align: center;
+      padding: 30px;
+    }
+
+    .main-card {
+      width: 400px;
+      background-color: white;
+      margin: 0 auto;
+      padding: 20px;
+      border-radius: 8px;
+    }
+
+    input {
+      padding: 8px;
+      width: 200px;
+    }
+
+    .add-btn {
+      padding: 8px 12px;
+      background-color: #008cba;
+      color: white;
+      border: none;
+      border-radius: 4px;
+    }
+
+    ul {
+      list-style-type: none;
+      padding: 0;
+    }
+
+    li {
+      background-color: #e9ecef;
+      margin: 8px 0;
+      padding: 10px;
+      border-radius: 4px;
+    }
+
+    .btn-success {
+      background-color: #4caf50;
+      color: white;
+      border: none;
+      padding: 5px 10px;
+      margin-left: 5px;
+    }
+    .btn-danger {
+      background-color: #f44336;
+      color: white;
+      border: none;
+      padding: 5px 10px;
+    }
+
+    .check-btn {
+      width: 100%;
+      padding: 10px;
+      margin-top: 15px;
+      background-color: #333;
+      color: white;
+      border: none;
+      border-radius: 4px;
+    }
+
+    #result-box {
+      margin-top: 15px;
+      font-size: 18px;
+      font-weight: bold;
+    }
+  </style>
+</head>
+<body>
+
+  <div class="main-card">
+    <h2>قائمة مهامي اليومية 📝</h2>
+    
+    <div>
+      <input type="text" id="user-input" placeholder="اكتب حاجة عايز تعملها...">
+      <button class="add-btn" onclick="addNewTask()">إضافة مهمة</button>
+    </div>
+
+    <ul id="my-list"></ul>
+
+    <button class="check-btn" onclick="checkMyDay()">هل بذلت قصارى جهدي اليوم</button>
+    
+    <div id="result-box"></div>
+  </div>
+
+  <script>  
+    // متغيرات عامة لحساب عدد المهام التي تم تنفيذها
+    let totalTasks = 0;
+    let completedTasks = 0;
+
+    function addNewTask() {
+      let inputElement = document.getElementById("user-input");
+      let text = inputElement.value;
+
+      if (text === "") {
+        alert("اكتب اسم المهمة الأول!");
+        return;
+      }
+
+      totalTasks = totalTasks + 1;
+
+      let list = document.getElementById("my-list");
+      let item = document.createElement("li");
+
+      let itemID = "task-" + totalTasks;
+      item.id = itemID;
+
+      item.innerHTML = text + " " +
+        "<button class='btn-success' onclick='markSuccess(\"" + itemID + "\")'>تم ✔</button> " +
+        "<button class='btn-danger' onclick='markFail(\"" + itemID + "\")'>متعملش ✖</button>";
+
+      list.appendChild(item);
+      inputElement.value = "";
+    }
+
+    function markSuccess(elementID) {
+      let targetItem = document.getElementById(elementID);
+      targetItem.style.backgroundColor = "#c8e6c9"; 
+      completedTasks = completedTasks + 1;
+    }
+
+    function markFail(elementID) {
+      let targetItem = document.getElementById(elementID);
+      targetItem.style.backgroundColor = "#ffcdd2"; 
+    }
+
+    function checkMyDay() {
+      let displayBox = document.getElementById("result-box");
+
+      if (totalTasks === 0) {
+        displayBox.innerText = "أضف مهام الأول علشان نحسبلك الإنجاز!";
+        return;
+      }
+
+      // حساب النسبة المئوية للبسط والمقام
+      let score = (completedTasks / totalTasks) * 100;
+
+      if (score >= 70) {
+        displayBox.style.color = "green";
+        displayBox.innerText =" عاش اعانك الله" + score + "% من مهامك النهاردة 👏";
+      } else {
+        displayBox.style.color = "red";
+        displayBox.innerText = "الله يعينك" + score + "% بس من المهام 😞";
+      }
+    }
+  </script>
+
+</body>
+</html>
