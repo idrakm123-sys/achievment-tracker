@@ -1,1 +1,339 @@
 
+import csv
+import hashlib
+import io
+import logging
+import os
+import re
+import zipfile
+from typing import Optional
+
+from google import genai
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("datamind_ai")
+
+DEFAULT_MODEL = "gemini-2.5-flash"
+
+st.set_page_config(
+    page_title="DataMind AI",
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+st.markdown(
+    """
+    <style>
+        .main-header {
+            direction: rtl;
+            text-align: right;
+            padding: 1rem 1.25rem;
+            border-radius: 12px;
+            background: linear-gradient(135deg, #111827 0%, #1f2937 100%);
+            color: #f9fafb;
+            margin-bottom: 1rem;
+            border: 1px solid #374151;
+        }
+        .main-header h1 {
+            margin: 0 0 0.25rem 0;
+            font-size: 1.6rem;
+        }
+        .main-header p {
+            margin: 0;
+            color: #d1d5db;
+            font-size: 0.95rem;
+        }
+        .rtl-block {
+            direction: rtl;
+            text-align: right;
+        }
+    </style>
+    <div class="main-header">
+        <h1>📊 DataMind AI</h1>
+        <p>تحليل البيانات الذكي، دراسة الجدوى، والمتابعة المحاسبية والمخزنية</p>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+def mask_secret(val: str) -> str:
+    cleaned = (val or "").strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= 8:
+        return "*" * len(cleaned)
+    return f"{cleaned[:4]}...{cleaned[-4:]}"
+
+
+def get_server_key() -> str:
+    key = ""
+    try:
+        key = str(st.secrets.get("GEMINI_API_KEY", "") or "").strip()
+    except Exception:
+        key = ""
+    if key:
+        return key
+    return str(os.environ.get("GEMINI_API_KEY", "") or "").strip()
+
+
+def sanitize_formula_cell(value):
+    if isinstance(value, str):
+        stripped = value.lstrip(" \t\r\n")
+        if stripped and stripped[0] in ("=", "+", "-", "@", "\t", "\r"):
+            return "'" + value
+    return value
+
+
+def sanitize_dataframe_for_export(df: pd.DataFrame) -> pd.DataFrame:
+    safe_df = df.copy()
+    for col in safe_df.columns:
+        if safe_df[col].dtype == object or str(safe_df[col].dtype) == "string":
+            safe_df[col] = safe_df[col].map(sanitize_formula_cell)
+    return safe_df
+
+
+def to_safe_csv_bytes(df: pd.DataFrame) -> bytes:
+    safe_df = sanitize_dataframe_for_export(df)
+    buf = io.StringIO()
+    safe_df.to_csv(buf, index=False, quoting=csv.QUOTE_NONNUMERIC)
+    return buf.getvalue().encode("utf-8-sig")
+
+
+def to_safe_xlsx_bytes(df: pd.DataFrame) -> bytes:
+    safe_df = sanitize_dataframe_for_export(df)
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        safe_df.to_excel(writer, index=False, sheet_name="Data")
+    return buf.getvalue()
+
+
+def redact_sensitive_text(text: str) -> str:
+    if not text:
+        return ""
+    # إخفاء أي مفاتيح محتملة تشبه AIza... أو مفاتيح طويلة
+    redacted = re.sub(r"AIza[0-9A-Za-z\-_]{10,}", "[REDACTED_KEY]", text)
+    redacted = re.sub(r"\b[A-Za-z0-9_\-]{32,}\b", "[REDACTED_TOKEN]", redacted)
+    return redacted
+
+
+def read_uploaded_file(uploaded_file) -> Optional[pd.DataFrame]:
+    name = (uploaded_file.name or "").lower()
+    raw_bytes = uploaded_file.getvalue()
+    file_hash = hashlib.sha256(raw_bytes).hexdigest()[:12]
+    logger.info("Loaded file hash=%s name=%s", file_hash, uploaded_file.name)
+
+    if name.endswith(".csv"):
+        for enc in ("utf-8-sig", "utf-8", "cp1256", "latin1"):
+            try:
+                return pd.read_csv(io.BytesIO(raw_bytes), encoding=enc)
+            except UnicodeDecodeError:
+                continue
+        return pd.read_csv(io.BytesIO(raw_bytes), encoding="utf-8", errors="replace")
+
+    if name.endswith(".xlsx"):
+        # فحص أمان مبسط لملفات xlsx لتجنب ملفات مضغوطة ضخمة أو غير صالحة
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+                total_uncompressed = sum(info.file_size for info in zf.infolist())
+                if total_uncompressed > 50 * 1024 * 1024:
+                    st.error("حجم الملف بعد فك الضغط كبير جداً (الحد الأقصى 50MB).")
+                    return None
+        except zipfile.BadZipFile:
+            st.error("ملف XLSX غير صالح أو تالف.")
+            return None
+        return pd.read_excel(io.BytesIO(raw_bytes), engine="openpyxl")
+
+    st.error("الصيغ المدعومة حالياً هي CSV و XLSX فقط.")
+    return None
+
+
+def build_df_summary(df: pd.DataFrame) -> str:
+    lines = [
+        f"عدد الصفوف: {len(df)} | عدد الأعمدة: {len(df.columns)}",
+        "الأعمدة وأنواعها: " + ", ".join(f"{c} ({df[c].dtype})" for c in df.columns),
+    ]
+    num_cols = df.select_dtypes(include="number").columns.tolist()
+    if num_cols:
+        desc = df[num_cols].describe().round(2).to_string()
+        lines.append("ملخص الأعمدة الرقمية:\n" + desc)
+    sample = sanitize_dataframe_for_export(df.head(8)).to_string(index=False)
+    lines.append("عينة من أول 8 صفوف:\n" + redact_sensitive_text(sample))
+    return "\n\n".join(lines)
+
+
+def ask_gemini_direct(api_key: str, model_name: str, prompt: str, context_text: str = "") -> str:
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        raise ValueError("مفتاح Gemini API فارغ. أدخل المفتاح في الشريط الجانبي أو في Secrets.")
+
+    client = genai.Client(api_key=clean_key)
+    full_prompt = prompt.strip()
+    if context_text.strip():
+        full_prompt = (
+            "أنت مساعد ذكي مختص في تحليل البيانات، المحاسبة، ودراسة الجدوى. "
+            "أجب باللغة العربية بوضوح ودقة، ولا تخترع أرقاماً غير موجودة في البيانات.\n\n"
+            f"سياق البيانات:\n{context_text.strip()}\n\n"
+            f"السؤال أو المطلوب:\n{full_prompt}"
+        )
+
+    # استدعاء مباشر بدون except Exception ليظهر الخطأ الحقيقي لو حدثت مشكلة
+    response = client.models.generate_content(
+        model=(model_name or DEFAULT_MODEL).strip(),
+        contents=full_prompt,
+    )
+    return response.text or "لم يقم النموذج بإرجاع نص."
+
+
+# --- الشريط الجانبي ---
+with st.sidebar:
+    st.markdown("### ⚙️ إعدادات الاتصال")
+    server_key = get_server_key()
+
+    if server_key:
+        st.caption(f"مفتاح الخادم متاح: `{mask_secret(server_key)}`")
+        use_custom_key = st.checkbox("استخدام مفتاح مختلف لهذه الجلسة", value=False)
+    else:
+        use_custom_key = True
+
+    if use_custom_key:
+        user_key = st.text_input(
+            "مفتاح Gemini API",
+            type="password",
+            placeholder="AIza...",
+            help="احصل على المفتاح من Google AI Studio ثم الصقه هنا.",
+        )
+        active_key = (user_key or "").strip()
+    else:
+        active_key = server_key
+
+    if active_key:
+        st.success(f"المفتاح جاهز: `{mask_secret(active_key)}`")
+    else:
+        st.warning("أدخل مفتاح Gemini API لتفعيل الذكاء الاصطناعي.")
+
+    model_name = st.text_input("اسم النموذج (Model)", value=DEFAULT_MODEL)
+
+    st.markdown("---")
+    st.markdown("### 📂 رفع ملف بيانات (اختياري)")
+    uploaded = st.file_uploader("اختر ملف CSV أو XLSX", type=["csv", "xlsx"])
+
+
+# --- تحميل البيانات إن وُجدت ---
+df = None
+if uploaded is not None:
+    df = read_uploaded_file(uploaded)
+
+
+# --- التبويبات الرئيسية ---
+tab_ai, tab_data, tab_feasibility = st.tabs(
+    ["🤖 مساعد الذكاء الاصطناعي", "📈 عرض وتحليل البيانات", "🧮 حاسبة دراسة جدوى سريعة"]
+)
+
+with tab_ai:
+    st.markdown('<div class="rtl-block">', unsafe_allow_html=True)
+    st.subheader("اسأل الذكاء الاصطناعي مباشرة")
+    st.markdown("</div>", unsafe_allow_html=True)
+
+    include_df_context = st.checkbox(
+        "إرفاق ملخص الملف المرفوع مع السؤال",
+        value=(df is not None),
+        disabled=(df is None),
+    )
+
+    question = st.text_area(
+        "اكتب سؤالك أو طلبك هنا",
+        height=120,
+        placeholder="مثال: قل مرحبا أو لخّص أهم الملاحظات في البيانات المرفوعة...",
+    )
+
+    if st.button("إرسال إلى Gemini", type="primary"):
+        context_str = build_df_summary(df) if (df is not None and include_df_context) else ""
+        answer = ask_gemini_direct(
+            api_key=active_key,
+            model_name=model_name,
+            prompt=question,
+            context_text=context_str,
+        )
+        st.markdown("### النتيجة")
+        st.markdown(f'<div class="rtl-block">{redact_sensitive_text(answer)}</div>', unsafe_allow_html=True)
+
+with tab_data:
+    if df is None:
+        st.info("ارفع ملف CSV أو XLSX من الشريط الجانبي لعرض الجدول والرسوم البيانية وتصديرها بأمان.")
+    else:
+        st.markdown(f"**عدد الصفوف:** {len(df)} | **عدد الأعمدة:** {len(df.columns)}")
+        st.dataframe(df, use_container_width=True)
+
+        num_cols = df.select_dtypes(include="number").columns.tolist()
+        cat_cols = [c for c in df.columns if c not in num_cols]
+
+        if num_cols:
+            c1, c2 = st.columns(2)
+            with c1:
+                x_col = st.selectbox("المحور الأفقي (X)", options=list(df.columns), index=0)
+            with c2:
+                y_col = st.selectbox("العمود الرقمي (Y)", options=num_cols, index=0)
+
+            chart_type = st.radio("نوع الرسم البياني", ["خطي (Line)", "أعمدة (Bar)"], horizontal=True)
+            if chart_type.startswith("خطي"):
+                fig = px.line(df, x=x_col, y=y_col, title=f"{y_col} حسب {x_col}")
+            else:
+                fig = px.bar(df, x=x_col, y=y_col, title=f"{y_col} حسب {x_col}")
+            st.plotly_chart(fig, use_container_width=True)
+        elif cat_cols:
+            st.info("لا توجد أعمدة رقمية واضحة لرسم مخطط عددي مباشر.")
+
+        col_dl1, col_dl2 = st.columns(2)
+        with col_dl1:
+            st.download_button(
+                "⬇️ تحميل CSV آمن",
+                data=to_safe_csv_bytes(df),
+                file_name="cleaned_data.csv",
+                mime="text/csv",
+            )
+        with col_dl2:
+            st.download_button(
+                "⬇️ تحميل XLSX آمن",
+                data=to_safe_xlsx_bytes(df),
+                file_name="cleaned_data.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+
+with tab_feasibility:
+    st.subheader("حساب نقطة التعادل وهامش الربح (حسابات بايثون الدقيقة)")
+    col_a, col_b, col_c = st.columns(3)
+    with col_a:
+        fixed_costs = st.number_input("التكاليف الثابتة الشهرية", min_value=0.0, value=10000.0, step=500.0)
+    with col_b:
+        var_cost_unit = st.number_input("التكلفة المتغيرة للوحدة", min_value=0.0, value=100.0, step=10.0)
+    with col_c:
+        price_unit = st.number_input("سعر بيع الوحدة", min_value=0.0, value=150.0, step=10.0)
+
+    expected_units = st.number_input("الكمية المتوقع بيعها شهرياً", min_value=0, value=300, step=10)
+
+    contribution_margin = price_unit - var_cost_unit
+    total_var_cost = var_cost_unit * expected_units
+    total_revenue = price_unit * expected_units
+    total_cost = fixed_costs + total_var_cost
+    net_profit = total_revenue - total_cost
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("هامش المساهمة للوحدة", f"{contribution_margin:,.2f}")
+    m2.metric("الإيراد المتوقع", f"{total_revenue:,.2f}")
+    m3.metric("إجمالي التكلفة", f"{total_cost:,.2f}")
+    m4.metric("صافي الربح / الخسارة المتوقعة", f"{net_profit:,.2f}")
+
+    if contribution_margin > 0:
+        break_even_units = fixed_costs / contribution_margin
+        break_even_sales = break_even_units * price_unit
+        st.success(
+            f"نقطة التعادل: **{break_even_units:,.1f} وحدة** "
+            f"(بقيمة مبيعات **{break_even_sales:,.2f}**)."
+        )
+    else:
+        st.error("سعر البيع أقل من أو يساوي التكلفة المتغيرة للوحدة؛ المشروع لا يحقق نقطة تعادل إيجابية.")
